@@ -138,6 +138,7 @@ async fn main() -> Result<()> {
             chunk_client,
             nar_cache: Arc::clone(&nar_cache),
             nix: nix.clone(),
+            peer_nars: Default::default(),
         },
         token.clone(),
     )));

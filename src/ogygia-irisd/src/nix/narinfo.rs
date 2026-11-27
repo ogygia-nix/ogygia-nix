@@ -1,6 +1,7 @@
 //! Building narinfo responses from store-path metadata.
 
 use ogygia_nixutils::Compression;
+use ogygia_nixutils::NarHash;
 use ogygia_nixutils::NarInfo;
 use ogygia_nixutils::PathInfo;
 
@@ -17,9 +18,7 @@ pub fn narinfo_from_path_info(info: &PathInfo) -> NarInfo {
     // Store path name without the `/nix/store/` prefix.
     let store_name = info.path.strip_prefix("/nix/store/").unwrap_or(&info.path);
 
-    // Encode the NarHash in the URL so NAR requests are self-describing and we
-    // don't need server-side state to match a narinfo to its NAR.
-    let url = format!("nar/{}/{}.nar.zst", info.nar_hash.to_hex(), store_name);
+    let url = nar_url(&info.nar_hash, store_name);
 
     // References and deriver are reported as bare store names, not full paths.
     let references: Vec<String> = info
@@ -50,9 +49,16 @@ pub fn narinfo_from_path_info(info: &PathInfo) -> NarInfo {
     }
 }
 
+/// irisd's URL for the NAR of `store_name` (a store path without
+/// `/nix/store/`) with NarHash `nar_hash`.
+pub fn nar_url(nar_hash: &NarHash, store_name: &str) -> String {
+    // Encode the NarHash in the URL so NAR requests are self-describing and we
+    // don't need server-side state to match a narinfo to its NAR.
+    format!("nar/{}/{}.nar.zst", nar_hash.to_hex(), store_name)
+}
+
 #[cfg(test)]
 mod tests {
-    use ogygia_nixutils::NarHash;
     use ogygia_nixutils::Signature;
 
     use super::*;

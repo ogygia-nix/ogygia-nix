@@ -7,6 +7,7 @@ use futures::stream::FuturesUnordered;
 use ogygia_nixutils::NarInfo;
 use ogygia_nixutils::Nix;
 
+use super::peer_nar::PeerNars;
 use crate::bloom::local::LocalBloom;
 use crate::bloom::peers::PeerBlooms;
 use crate::config::Config;
@@ -21,6 +22,7 @@ pub struct AppState {
     pub chunk_client: reqwest::Client,
     pub nar_cache: Arc<NarCache>,
     pub nix: Nix,
+    pub peer_nars: PeerNars,
 }
 
 impl AppState {
@@ -88,7 +90,7 @@ impl AppState {
 }
 
 /// Fetch and parse a narinfo from a single peer.
-async fn fetch_narinfo_from_peer(
+pub(super) async fn fetch_narinfo_from_peer(
     client: reqwest::Client,
     peer_url: String,
     hash: String,

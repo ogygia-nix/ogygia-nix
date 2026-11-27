@@ -5,6 +5,7 @@
 //! store. `moka::future::Cache` indexes the entries in memory with
 //! time-to-idle and weighted-size eviction.
 
+use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -244,19 +245,62 @@ impl NarCache {
     /// no entry with the same NarHash is cached. Concurrent calls for one
     /// path share a single compression.
     pub async fn ensure(&self, path_info: &PathInfo) -> Result<Arc<CachedNar>> {
-        let store_hash = StoreHash::from_store_path(&path_info.path)?;
-        let dir = &self.dir;
+        self.put(&path_info.path, path_info.nar_hash, || {
+            generate_cached_nar(&self.dir, path_info)
+        })
+        .await
+    }
+
+    /// Move the verified compressed NAR at `nar_tmp`, which `narinfo`
+    /// describes, into the cache, unless an entry with its NarHash is
+    /// already cached. `nar_tmp` must be in the cache directory.
+    pub async fn insert_download(&self, nar_tmp: &Path, narinfo: NarInfo) -> Result<()> {
+        let store_path = narinfo.store_path.clone();
+        let store_name = store_path
+            .strip_prefix("/nix/store/")
+            .ok_or_else(|| anyhow::anyhow!("Invalid store path: {store_path}"))?;
+        let nar_hash = narinfo.nar_hash;
+        self.put(&store_path, nar_hash, || async move {
+            let narinfo_tmp = self.dir.join(format!("{store_name}.narinfo.tmp"));
+            tokio::fs::write(&narinfo_tmp, narinfo.to_string())
+                .await
+                .with_context(|| format!("Failed to write {}", narinfo_tmp.display()))?;
+            Ok(GeneratedNar {
+                store_name: store_name.to_string(),
+                files: EntryFiles::new(&self.dir, store_name),
+                nar_tmp: nar_tmp.to_path_buf(),
+                narinfo_tmp,
+                file_size: narinfo.file_size,
+            })
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Return the entry for `store_path`, putting the files `generate`
+    /// writes in place unless an entry with `nar_hash` is cached.
+    async fn put<F, Fut>(
+        &self,
+        store_path: &str,
+        nar_hash: NarHash,
+        generate: F,
+    ) -> Result<Arc<CachedNar>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<GeneratedNar>>,
+    {
+        let store_hash = StoreHash::from_store_path(store_path)?;
         let result = self
             .cache
             .entry(store_hash.to_string())
             .and_try_compute_with(|entry| async move {
                 if let Some(entry) = &entry
                     && let Ok(Some(narinfo)) = self.narinfo(entry.value()).await
-                    && narinfo.nar_hash == path_info.nar_hash
+                    && narinfo.nar_hash == nar_hash
                 {
                     return Ok(Op::Nop);
                 }
-                let generated = generate_cached_nar(dir, path_info).await?;
+                let generated = generate().await?;
                 if let Some(entry) = entry {
                     // Readers of the stale entry must not open the files
                     // that are about to replace it.
@@ -275,7 +319,7 @@ impl NarCache {
                 cached
             }
             CompResult::StillNone(_) | CompResult::Removed(_) => {
-                anyhow::bail!("NAR cache entry for {} vanished", path_info.path)
+                anyhow::bail!("NAR cache entry for {store_path} vanished")
             }
         };
         Ok(cached)

@@ -1,5 +1,6 @@
 //! HTTP request handlers for Nix binary cache protocol
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use axum::http::StatusCode;
 use axum::http::header::CACHE_CONTROL;
 use axum::response::IntoResponse;
 use axum::response::Response;
+use ogygia_nixutils::NarHash;
 use ogygia_nixutils::NarInfo;
 use ogygia_nixutils::PathInfo;
 use ogygia_nixutils::StoreHash;
@@ -173,7 +175,8 @@ async fn try_local_narinfo(state: &AppState, hash: &str) -> Option<NarInfo> {
 /// Path format: `nar/{nar_hash}/{store_hash}-{name}.nar.zst`
 /// The NarHash in the URL makes requests self-describing so we don't need
 /// server-side state to match narinfo responses to NAR content. Supports
-/// `Range` requests when the NAR is served from the local store.
+/// `Range` requests when the NAR is served from the NAR cache, the local
+/// store or a peer download already running.
 pub async fn get_nar(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -191,7 +194,7 @@ pub async fn get_nar(
     }
 
     // Try peers via bloom lookup
-    peer_nar::serve(&state, hash, nar_hash, &path).await
+    peer_nar::serve(&state, hash, nar_hash, &path, range).await
 }
 
 /// GET /local/nar/{path} — local-only NAR download (no peer fan-out)
@@ -287,7 +290,7 @@ async fn try_local_nar(
         },
         None => None,
     };
-    let (narinfo, mut file) = match hit {
+    let (narinfo, file) = match hit {
         Some(opened) => opened,
         None => {
             let path_info = match state.nix.find_path_info(&store_hash).await {
@@ -332,43 +335,91 @@ async fn try_local_nar(
             }
         }
     };
+    serve_cached_nar(hash, &narinfo, file, range).await
+}
 
+/// Serve the cached NAR `file`, which `narinfo` describes, or the byte
+/// range `range` of it.
+async fn serve_cached_nar(
+    hash: &str,
+    narinfo: &NarInfo,
+    mut file: tokio::fs::File,
+    range: Option<(u64, Option<u64>)>,
+) -> Response {
     let store_path = &narinfo.store_path;
-    let file_size = narinfo.file_size;
-    let file_hash = narinfo.file_hash.to_sri();
-
-    match range {
-        Some((start, end)) => {
-            // Clamp end to file boundary
-            let end = end.map(|e| e.min(file_size - 1)).unwrap_or(file_size - 1);
-
-            if start >= file_size || (end < start) {
-                let content_range = format!("bytes */{}", file_size);
-                return (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [("content-range", content_range.as_str())],
-                )
-                    .into_response();
-            }
-
-            if start > 0 {
+    let range = match byte_range(range, narinfo.file_size) {
+        Ok(range) => range,
+        Err(e) => return e.into_response(),
+    };
+    let body = match &range {
+        Some(range) => {
+            if range.start > 0 {
                 use tokio::io::AsyncSeekExt;
-                if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
-                    tracing::error!("Failed to seek to {} for {}: {}", start, hash, e);
+                if let Err(e) = file.seek(std::io::SeekFrom::Start(range.start)).await {
+                    tracing::error!("Failed to seek to {} for {}: {}", range.start, hash, e);
                     return (StatusCode::INTERNAL_SERVER_ERROR, "Seek failed").into_response();
                 }
             }
-
-            let length = end - start + 1;
-            let body = Body::from_stream(ReaderStream::new(file.take(length)));
-            let content_length = length.to_string();
-            let content_range = format!("bytes {}-{}/{}", start, end, file_size);
             tracing::info!(
                 "Serving cached NAR for {} (range {}-{})",
                 store_path,
-                start,
-                end,
+                range.start,
+                range.end - 1,
             );
+            Body::from_stream(ReaderStream::new(file.take(range.end - range.start)))
+        }
+        None => {
+            tracing::info!("Serving cached NAR for {}", store_path);
+            Body::from_stream(ReaderStream::new(file))
+        }
+    };
+    nar_response(narinfo.file_size, narinfo.file_hash, range, body)
+}
+
+/// The part of a `file_size`-byte file that a parsed `Range` header asks
+/// for: `None` for the whole file.
+pub(super) fn byte_range(
+    range: Option<(u64, Option<u64>)>,
+    file_size: u64,
+) -> Result<Option<Range<u64>>, RangeNotSatisfiable> {
+    let Some((start, end)) = range else {
+        return Ok(None);
+    };
+    // Clamp end to file boundary
+    let end = end.map(|e| e.min(file_size - 1)).unwrap_or(file_size - 1);
+
+    if start >= file_size || (end < start) {
+        return Err(RangeNotSatisfiable(file_size));
+    }
+    Ok(Some(start..end + 1))
+}
+
+/// A `Range` outside a file of this size; responds `416`.
+pub(super) struct RangeNotSatisfiable(u64);
+
+impl IntoResponse for RangeNotSatisfiable {
+    fn into_response(self) -> Response {
+        let content_range = format!("bytes */{}", self.0);
+        (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [("content-range", content_range.as_str())],
+        )
+            .into_response()
+    }
+}
+
+/// A NAR response whose `body` is `range` of the file, or all of it.
+pub(super) fn nar_response(
+    file_size: u64,
+    file_hash: NarHash,
+    range: Option<Range<u64>>,
+    body: Body,
+) -> Response {
+    let file_hash = file_hash.to_sri();
+    match range {
+        Some(range) => {
+            let content_length = (range.end - range.start).to_string();
+            let content_range = format!("bytes {}-{}/{}", range.start, range.end - 1, file_size);
             (
                 StatusCode::PARTIAL_CONTENT,
                 [
@@ -383,8 +434,6 @@ async fn try_local_nar(
                 .into_response()
         }
         None => {
-            tracing::info!("Serving cached NAR for {}", store_path);
-            let body = Body::from_stream(ReaderStream::new(file));
             let content_length = file_size.to_string();
             (
                 StatusCode::OK,
@@ -681,6 +730,7 @@ mod tests {
                 chunk_client: reqwest::Client::new(),
                 nar_cache,
                 nix,
+                peer_nars: Default::default(),
             })
         }
 
@@ -775,6 +825,7 @@ mod tests {
                 chunk_client: reqwest::Client::new(),
                 nar_cache: Arc::new(nar_cache),
                 nix: ogygia_nixutils::Nix::in_memory(store).await.unwrap(),
+                peer_nars: Default::default(),
             });
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
