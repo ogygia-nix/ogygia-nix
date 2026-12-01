@@ -1,13 +1,13 @@
 //! HTTP server for Nix binary cache protocol
 
 mod handlers;
+mod peer_nar;
 mod routes;
 mod state;
 
 use std::sync::Arc;
 
 use anyhow::Result;
-use ogygia_nixutils::Nix;
 pub use routes::create_router;
 pub use state::AppState;
 use tokio_util::sync::CancellationToken;
@@ -16,29 +16,10 @@ use tower_http::trace::DefaultOnResponse;
 use tower_http::trace::TraceLayer;
 use tracing::Level;
 
-use crate::bloom::local::LocalBloom;
-use crate::bloom::peers::PeerBlooms;
-use crate::config::Config;
-use crate::nix::cache::NarCache;
-
 /// Start HTTP servers on all configured listen addresses with graceful shutdown.
-pub async fn start(
-    config: Arc<Config>,
-    local_bloom: Arc<LocalBloom>,
-    peer_blooms: Arc<PeerBlooms>,
-    http_client: reqwest::Client,
-    nar_cache: Arc<NarCache>,
-    nix: Nix,
-    token: CancellationToken,
-) -> Result<()> {
-    let state = Arc::new(AppState {
-        config: config.clone(),
-        local_bloom,
-        peer_blooms,
-        http_client,
-        nar_cache,
-        nix,
-    });
+pub async fn start(state: AppState, token: CancellationToken) -> Result<()> {
+    let config = Arc::clone(&state.config);
+    let state = Arc::new(state);
 
     let app = create_router(state).layer(
         TraceLayer::new_for_http()
