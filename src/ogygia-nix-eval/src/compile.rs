@@ -1745,7 +1745,7 @@ fn underflows(text: &str) -> bool {
 }
 
 /// A decimal literal as significant digits and the power of ten they are
-/// scaled by, `None` for an exponent out of range.
+/// scaled by, `None` for an exponent or adjusted scale out of range.
 fn decimal(text: &str) -> Option<(String, i64)> {
     let (mantissa, exp) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
     let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -1755,8 +1755,14 @@ fn decimal(text: &str) -> Option<(String, i64)> {
     if significant.is_empty() {
         return Some((String::new(), 0));
     }
-    let scale =
-        exp.parse::<i64>().ok()? - frac.len() as i64 + (digits.len() - significant.len()) as i64;
+    // A written exponent can fit in i64 while its adjusted scale does not.
+    // Treat that as out of range too, rather than wrapping a tiny value's
+    // scale to a large positive one.
+    let scale = exp
+        .parse::<i64>()
+        .ok()?
+        .checked_sub(frac.len() as i64)?
+        .checked_add((digits.len() - significant.len()) as i64)?;
     Some((significant.to_owned(), scale))
 }
 
@@ -1778,6 +1784,31 @@ mod tests {
         assert_eq!(parse_float("2.2250738585072013e-308"), after);
         assert_eq!(parse_float("2.225073858507201259574e-308"), after);
         assert_eq!(parse_float("2.225073858507201259573e-308"), None);
+    }
+
+    #[test]
+    fn float_extreme_exponents_rejected_at_compile_time() {
+        let ctx = Context::new(crate::Io::pure());
+        for text in [
+            ".01e-9223372036854775808",
+            "0.01e-9223372036854775808",
+            "-.01e-9223372036854775808",
+            ".01E-9223372036854775808",
+            ".1e-9223372036854775808",
+            ".01e-9223372036854775807",
+            ".001e-9223372036854775807",
+            ".001e-9223372036854775806",
+            "1.e-9223372036854775808",
+            "1.00e-9223372036854775808",
+            ".010e-9223372036854775808",
+            ".01e-9223372036854775809",
+            ".01e9223372036854775807",
+            ".01e9223372036854775808",
+            "if true then 1 else .01e-9223372036854775808",
+            "builtins.tryEval .01e-9223372036854775808",
+        ] {
+            assert!(ctx.compile_str(text, "/").is_err(), "{text}");
+        }
     }
 
     #[test]
