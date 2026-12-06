@@ -31,7 +31,7 @@
     # Nix master, pinned by rev so that `nix flake update` and Renovate's
     # lock file maintenance leave it alone; Renovate moves it to master in a
     # PR of its own. It builds with its own nixpkgs, as Nix's CI tests it.
-    nix.url = "github:NixOS/nix/16fa212a96192479593620e9b928733aaf7a2a6d";
+    nix.url = "github:NixOS/nix/7bfa23b85dcf214e8eca257b0f0602c4dc2896a3";
   };
 
   outputs = { self, nixpkgs, flake-utils, treefmt-nix, fenix, crane, advisory-db, nix-fast-build, nix }:
