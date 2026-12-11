@@ -129,7 +129,9 @@ pub fn add_error_context<'a>(ev: &Eval<'a>, context: Value<'a>, v: Value<'a>) ->
 
 pub fn try_eval<'a>(ev: &Eval<'a>, v: Value<'a>) -> R<'a> {
     let (success, value) = match ev.force(v) {
-        Ok(v) => (true, v),
+        // Force to detect errors, but keep the argument's original identity.
+        // Storing the forced result could make distinct thunks compare equal.
+        Ok(_) => (true, v),
         Err(e) if matches!(e.kind, ErrorKind::Throw | ErrorKind::Assert) => {
             (false, Value::Bool(false))
         }
