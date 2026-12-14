@@ -96,8 +96,9 @@ well_known! {
 }
 
 /// The names Nix interns before reading any input, in its order: the
-/// names it refers to itself, those of the builtins, and the variables of
-/// `derivation`. Attribute sets are ordered by symbol, so these come first.
+/// names it refers to itself, those of the builtins, the variables of
+/// `derivation`, and those libflake reads and parses from `call-flake.nix`.
+/// Attribute sets are ordered by symbol, so these come first.
 pub const NIX_STARTUP: &[&str] = &[
     "<with>",
     "outPath",
@@ -364,6 +365,37 @@ pub const NIX_STARTUP: &[&str] = &[
     "outputsList",
     "x",
     "outputToAttrListElement",
+    "inputs",
+    "nixConfig",
+    "url",
+    "flake",
+    "follows",
+    "publicKeys",
+    "sourceInfo",
+    "dir",
+    "lockFile",
+    "lockFileStr",
+    "resolveInput",
+    "inputSpec",
+    "getInputByPath",
+    "root",
+    "nodeName",
+    "nodes",
+    "allNodes",
+    "hasOverride",
+    "overrides",
+    "isRelative",
+    "node",
+    "locked",
+    "parentNode",
+    "parent",
+    "fetchTreeFinal",
+    "info",
+    "subdir",
+    "subdirBase",
+    "result",
+    "inputName",
+    "_type",
 ];
 
 /// The names in [`NIX_STARTUP`] that Nix leaves out in pure evaluation mode.
