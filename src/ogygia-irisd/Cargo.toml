@@ -56,11 +56,11 @@ tracing-subscriber = { workspace = true }
 # Utilities
 bytes = { workspace = true }
 futures = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 
 # Filesystem watching
 notify = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
