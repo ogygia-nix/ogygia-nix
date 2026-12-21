@@ -16,6 +16,7 @@ use tracing_subscriber::EnvFilter;
 
 mod bloom;
 mod config;
+mod multifetch;
 mod nix;
 mod server;
 mod store;
@@ -69,6 +70,12 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(30))
         .build()
         .expect("failed to build HTTP client");
+    // No total timeout: multifetch bounds stalls, and one chunk over a slow
+    // link may take minutes.
+    let chunk_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .expect("failed to build HTTP client");
 
     // Initialize NAR disk cache
     let nar_cache: Arc<nix::cache::NarCache> = Arc::new(
@@ -117,12 +124,15 @@ async fn main() -> Result<()> {
     // HTTP server: started before the store scan so we serve peer lookups
     // immediately. GET /bloom returns 503 until the initial scan completes.
     tasks.push(tokio::spawn(server::start(
-        config,
-        Arc::clone(&local_bloom),
-        Arc::clone(&peer_blooms),
-        http_client,
-        nar_cache,
-        nix.clone(),
+        server::AppState {
+            config,
+            local_bloom: Arc::clone(&local_bloom),
+            peer_blooms: Arc::clone(&peer_blooms),
+            http_client,
+            chunk_client,
+            nar_cache,
+            nix: nix.clone(),
+        },
         token.clone(),
     )));
 
