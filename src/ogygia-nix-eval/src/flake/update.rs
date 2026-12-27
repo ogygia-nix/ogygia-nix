@@ -119,13 +119,15 @@ impl<'a> Locker<'_, 'a> {
 
     /// Lock the inputs `inputs` of the flake at `path`, whose node is
     /// already added, as the flake at `decl` declares them, reusing what
-    /// node `old` of an old lock file locks.
+    /// node `old` of an old lock file locks. `declared` says whether
+    /// `inputs` are read from a `flake.nix` rather than kept from `old`.
     fn lock_inputs(
         &mut self,
         path: &[String],
         inputs: &BTreeMap<String, InputSpec>,
         decl: &[String],
         old: Old<'_>,
+        declared: bool,
     ) -> R<'a, ()> {
         for (name, spec) in inputs {
             self.register(decl, child(path, name), spec);
@@ -156,7 +158,7 @@ impl<'a> Locker<'_, 'a> {
                         Some((k, n))
                             if n.original.as_ref() == Some(&attrs) && n.parent == parent =>
                         {
-                            self.reuse(&p, Old { key: k, ..old })?
+                            self.reuse(&p, Old { key: k, ..old }, declared)?
                         }
                         _ => {
                             let decl = over.as_deref().unwrap_or(decl);
@@ -177,9 +179,9 @@ impl<'a> Locker<'_, 'a> {
 
     /// Keep node `old` of an old lock file as the input at `path`. Its
     /// inputs are kept as `old` locks them, unless one follows another
-    /// without an override saying what it is, when they are locked anew
-    /// from its `flake.nix`.
-    fn reuse(&mut self, path: &[String], old: Old<'_>) -> R<'a, ()> {
+    /// without an override saying what it is and the input is `declared`
+    /// by a `flake.nix`, when they are locked anew from its own.
+    fn reuse(&mut self, path: &[String], old: Old<'_>, declared: bool) -> R<'a, ()> {
         let (k, n) = old.lock.node(old.key)?;
         if self.keeping.iter().any(|x| x == k) {
             return eval_err(format!("lock file node '{k}' is its own input"));
@@ -194,9 +196,10 @@ impl<'a> Locker<'_, 'a> {
                 parent: n.parent.clone(),
             },
         );
-        let stale = n.inputs.iter().any(|(name, edge)| {
-            matches!(edge, Edge::Follows(_)) && self.overriding(&child(path, name)).is_none()
-        });
+        let stale = declared
+            && n.inputs.iter().any(|(name, edge)| {
+                matches!(edge, Edge::Follows(_)) && self.overriding(&child(path, name)).is_none()
+            });
         self.keeping.push(k.to_owned());
         let locked = if !stale {
             self.keep_inputs(path, n, old)
@@ -230,7 +233,7 @@ impl<'a> Locker<'_, 'a> {
             };
             inputs.insert(name.clone(), spec);
         }
-        self.lock_inputs(path, &inputs, old.at, old)
+        self.lock_inputs(path, &inputs, old.at, old, false)
     }
 
     /// Lock the inputs the `flake.nix` of the input at `path` declares,
@@ -243,7 +246,7 @@ impl<'a> Locker<'_, 'a> {
             .map(flakeref::to_string)
             .unwrap_or_default();
         let loaded = file::load(self.ev, &located.dir, &shown)?;
-        self.lock_inputs(path, &loaded.inputs, path, old)
+        self.lock_inputs(path, &loaded.inputs, path, old, true)
     }
 
     /// Where the input at `path`, whose node is added, is: fetched from
@@ -331,7 +334,7 @@ impl<'a> Locker<'_, 'a> {
         };
         self.fetching.push(attrs);
         let keeping = std::mem::take(&mut self.keeping);
-        let locked = self.lock_inputs(path, &loaded.inputs, path, old);
+        let locked = self.lock_inputs(path, &loaded.inputs, path, old, true);
         self.keeping = keeping;
         self.fetching.pop();
         locked
@@ -399,7 +402,7 @@ pub fn lock<'a>(
         key: &old.root,
         at: &[],
     };
-    locker.lock_inputs(&[], inputs, &[], old)?;
+    locker.lock_inputs(&[], inputs, &[], old, true)?;
     let lock = Lock {
         root: key(&[]),
         nodes: locker.nodes,

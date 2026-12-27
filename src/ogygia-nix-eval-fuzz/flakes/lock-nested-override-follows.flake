@@ -1,0 +1,17 @@
+#~flake path:@dir(root)#v
+#~lock
+#~tree c path
+#~file flake.nix
+{ outputs = { self }: { v = "c"; }; }
+#~tree y path
+#~file flake.nix
+{ outputs = { self }: { v = "y"; }; }
+#~tree b path
+#~file flake.nix
+{ inputs.c.url = "path:@dir(c)"; outputs = { self, c }: { v = c.v; }; }
+#~tree a path
+#~file flake.nix
+{ inputs.b.url = "path:@dir(b)"; inputs.y.url = "path:@dir(y)"; inputs.b.inputs.c.follows = "y"; outputs = { self, b, y }: { v = b.v; }; }
+#~tree root path
+#~file flake.nix
+{ inputs.a.url = "path:@dir(a)"; outputs = { self, a }: { v = a.v; }; }
