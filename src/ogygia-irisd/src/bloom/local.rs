@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use anyhow::Result;
 use arc_swap::ArcSwapOption;
 use fastbloom::AtomicBloomFilter;
+use tokio::sync::mpsc;
 
 use super::BLOOM_SEED;
 
@@ -129,6 +130,20 @@ impl LocalBloom {
         state.deletion_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a deletion and, if that pushes the bloom past its rebuild
+    /// threshold, send a rebuild request on `rebuild_tx`.
+    pub fn record_deletion(&self, rebuild_tx: &mpsc::Sender<()>) {
+        self.mark_deletion();
+        if self.needs_rebuild() {
+            tracing::info!(
+                "Bloom filter deletion threshold exceeded ({} deletions / {} elements), requesting rebuild",
+                self.deletion_count(),
+                self.element_count(),
+            );
+            rebuild_tx.try_send(()).ok();
+        }
+    }
+
     /// Whether the false positive rate has degraded enough to warrant a rebuild.
     pub fn needs_rebuild(&self) -> bool {
         let state = self.write_bloom.read().expect("write_bloom poisoned");
@@ -199,6 +214,12 @@ impl LocalBloom {
     pub fn deletion_count(&self) -> usize {
         let state = self.write_bloom.read().expect("write_bloom poisoned");
         state.deletion_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn contains(&self, hash: &str) -> bool {
+        let state = self.write_bloom.read().expect("write_bloom poisoned");
+        state.filter.contains(hash)
     }
 }
 
