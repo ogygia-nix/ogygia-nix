@@ -77,11 +77,25 @@ async fn main() -> Result<()> {
         .build()
         .expect("failed to build HTTP client");
 
+    // Handle to the local Nix installation, cheaply cloned across the HTTP
+    // server, NAR cache, scanner, and watcher. The read-only database is opened
+    // lazily on first use and its connection pool shared across every clone.
+    let nix = Nix::default();
+
+    // Rebuild channel: the watcher and NAR cache send rebuild requests, the
+    // scanner receives them
+    let (rebuild_tx, rebuild_rx) = tokio::sync::mpsc::channel::<()>(1);
+
     // Initialize NAR disk cache
     let nar_cache: Arc<nix::cache::NarCache> = Arc::new(
-        nix::cache::NarCache::new(&config.cache)
-            .await
-            .context("Failed to initialize NAR cache")?,
+        nix::cache::NarCache::new(
+            &config.cache,
+            nix.clone(),
+            Arc::clone(&local_bloom),
+            rebuild_tx.clone(),
+        )
+        .await
+        .context("Failed to initialize NAR cache")?,
     );
     tracing::info!("NAR cache dir: {}", config.cache.dir.display());
     tracing::info!(
@@ -98,11 +112,6 @@ async fn main() -> Result<()> {
         tracing::info!("NAR cache: recovered {} entries from disk", recovered);
     }
 
-    // Handle to the local Nix installation, cheaply cloned across the HTTP
-    // server, scanner, and watcher. The read-only database is opened lazily on
-    // first use and its connection pool shared across every clone.
-    let nix = Nix::default();
-
     // Cancellation token for coordinated shutdown
     let token = CancellationToken::new();
 
@@ -114,9 +123,6 @@ async fn main() -> Result<()> {
             token.cancel();
         });
     }
-
-    // Rebuild channel: watcher sends rebuild requests, scanner receives
-    let (rebuild_tx, rebuild_rx) = tokio::sync::mpsc::channel::<()>(1);
 
     // Spawn background tasks
     let mut tasks: Vec<JoinHandle<Result<()>>> = Vec::new();
@@ -130,15 +136,19 @@ async fn main() -> Result<()> {
             peer_blooms: Arc::clone(&peer_blooms),
             http_client,
             chunk_client,
-            nar_cache,
+            nar_cache: Arc::clone(&nar_cache),
             nix: nix.clone(),
         },
         token.clone(),
     )));
 
     {
-        let scanner =
-            store::scanner::StoreScanner::new(Arc::clone(&local_bloom), nix.clone(), rebuild_rx);
+        let scanner = store::scanner::StoreScanner::new(
+            Arc::clone(&local_bloom),
+            Arc::clone(&nar_cache),
+            nix.clone(),
+            rebuild_rx,
+        );
         let local_bloom = Arc::clone(&local_bloom);
 
         tasks.push(tokio::spawn(async move {
@@ -152,10 +162,13 @@ async fn main() -> Result<()> {
     // Store watcher (optional, runs until cancelled)
     if !cli.no_watch {
         let bloom = Arc::clone(&local_bloom);
+        let nar_cache = Arc::clone(&nar_cache);
         let nix = nix.clone();
         let token = token.clone();
         tasks.push(tokio::spawn(async move {
-            let watcher = Arc::new(store::watcher::StoreWatcher::new(bloom, nix, rebuild_tx));
+            let watcher = Arc::new(store::watcher::StoreWatcher::new(
+                bloom, nar_cache, nix, rebuild_tx,
+            ));
             watcher.start(token).await
         }));
     }

@@ -722,10 +722,20 @@ mod tests {
                 ..Default::default()
             },
         };
+        let nix = Nix::in_memory(&[]).await.unwrap();
+        let local_bloom = Arc::new(LocalBloom::new(0.01, 0.1));
+        let nar_cache = NarCache::new(
+            &config.cache,
+            nix.clone(),
+            Arc::clone(&local_bloom),
+            mpsc::channel(1).0,
+        )
+        .await
+        .unwrap();
         AppState {
-            nar_cache: Arc::new(NarCache::new(&config.cache).await.unwrap()),
+            nar_cache: Arc::new(nar_cache),
             config: Arc::new(config),
-            local_bloom: Arc::new(LocalBloom::new(0.01, 0.1)),
+            local_bloom,
             peer_blooms: Arc::new(PeerBlooms::new(
                 Duration::from_secs(300),
                 Duration::from_secs(600),
@@ -734,7 +744,7 @@ mod tests {
             )),
             http_client,
             chunk_client,
-            nix: Nix::in_memory(&[]).await.unwrap(),
+            nix,
         }
     }
 

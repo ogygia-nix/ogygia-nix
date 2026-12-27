@@ -13,6 +13,7 @@ use axum::http::header::CACHE_CONTROL;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use ogygia_nixutils::NarInfo;
+use ogygia_nixutils::PathInfo;
 use ogygia_nixutils::StoreHash;
 use serde::Deserialize;
 use serde::Serialize;
@@ -21,7 +22,6 @@ use tokio_util::io::ReaderStream;
 
 use super::AppState;
 use super::peer_nar;
-use crate::nix::narinfo::narinfo_from_path_info;
 
 /// GET /nix-cache-info
 pub async fn nix_cache_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -75,8 +75,8 @@ pub async fn get_narinfo(
         }
     };
 
-    // 1. Try local store first
-    if let Some(narinfo) = try_local_store_narinfo(&state, hash).await {
+    // 1. Try the local cache and store first
+    if let Some(narinfo) = try_local_narinfo(&state, hash).await {
         return (
             StatusCode::OK,
             [("content-type", "text/x-nix-narinfo")],
@@ -117,7 +117,7 @@ pub async fn get_local_narinfo(
         }
     };
 
-    match try_local_store_narinfo(&state, hash).await {
+    match try_local_narinfo(&state, hash).await {
         Some(narinfo) => (
             StatusCode::OK,
             [("content-type", "text/x-nix-narinfo")],
@@ -128,12 +128,19 @@ pub async fn get_local_narinfo(
     }
 }
 
-/// Try to generate narinfo from local /nix/store path.
+/// Narinfo for a path in the NAR cache or, failing that, the Nix store.
 ///
-/// Ensures the NAR is cached so the response includes the real compressed
-/// FileHash and FileSize (needed for integrity validation and range requests).
-async fn try_local_store_narinfo(state: &AppState, hash: &str) -> Option<NarInfo> {
+/// A path found only in the store has its NAR compressed and cached first,
+/// so the narinfo carries the real FileHash and FileSize.
+async fn try_local_narinfo(state: &AppState, hash: &str) -> Option<NarInfo> {
     let store_hash = hash.parse::<StoreHash>().ok()?;
+    if let Some(cached) = state.nar_cache.get(hash).await {
+        match state.nar_cache.narinfo(&cached).await {
+            Ok(Some(narinfo)) => return Some(narinfo),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("Failed to read cached narinfo for {}: {:#}", hash, e),
+        }
+    }
     let path_info = match state.nix.find_path_info(&store_hash).await {
         Ok(Some(info)) => info,
         Ok(None) => return None,
@@ -143,25 +150,22 @@ async fn try_local_store_narinfo(state: &AppState, hash: &str) -> Option<NarInfo
         }
     };
 
-    let store_path = PathBuf::from(&path_info.path);
-    tracing::debug!("Found store path for {}: {}", hash, store_path.display());
-
-    let mut narinfo = narinfo_from_path_info(&path_info);
-
-    // Generate/retrieve the cached NAR to get real FileHash and FileSize
-    match state.nar_cache.ensure(hash, &store_path).await {
-        Ok(cached) => {
-            narinfo.file_hash = cached.file_hash;
-            narinfo.file_size = cached.file_size;
-        }
+    match state.nar_cache.ensure(&path_info).await {
+        Ok(cached) => match state.nar_cache.narinfo(&cached).await {
+            Ok(narinfo) => {
+                tracing::info!("Generated narinfo for {} from local store", hash);
+                narinfo
+            }
+            Err(e) => {
+                tracing::error!("Failed to read cached narinfo for {}: {:#}", hash, e);
+                None
+            }
+        },
         Err(e) => {
-            tracing::error!("Failed to generate NAR for {}: {}", store_path.display(), e);
-            return None;
+            tracing::error!("Failed to generate NAR for {}: {:#}", path_info.path, e);
+            None
         }
     }
-
-    tracing::info!("Generated narinfo for {} from local store", hash);
-    Some(narinfo)
 }
 
 /// GET /nar/{path}
@@ -181,7 +185,7 @@ pub async fn get_nar(
     };
 
     let range = parse_byte_range(&headers);
-    let local = try_local_store_nar(&state, hash, nar_hash, range, false).await;
+    let local = try_local_nar(&state, hash, nar_hash, range, false).await;
     if local.status() != StatusCode::NOT_FOUND {
         return local;
     }
@@ -214,7 +218,7 @@ pub async fn get_local_nar(
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .any(|directive| directive.trim().eq_ignore_ascii_case("only-if-cached"));
-    try_local_store_nar(&state, hash, nar_hash, range, only_if_cached).await
+    try_local_nar(&state, hash, nar_hash, range, only_if_cached).await
 }
 
 /// Parse a NAR path into `(nar_hash, store_hash)`.
@@ -251,14 +255,15 @@ fn parse_byte_range(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
     Some((start, end))
 }
 
-/// Try to serve a NAR from the local store via the disk cache.
+/// Try to serve a NAR from the NAR cache, filling it from the Nix store on a
+/// miss.
 ///
-/// When `range` is `Some`, returns a `206 Partial Content` response for
-/// the requested byte range. Supports open-ended `(start, None)` and
-/// closed `(start, Some(end))` ranges. When `only_if_cached` is set, a NAR
-/// that is not already cached gets `504 Gateway Timeout` instead of being
-/// generated.
-async fn try_local_store_nar(
+/// Only an entry whose NarHash is `expected_nar_hash` is served. When
+/// `range` is `Some`, returns a `206 Partial Content` response for the
+/// requested byte range. Supports open-ended `(start, None)` and closed
+/// `(start, Some(end))` ranges. When `only_if_cached` is set, a NAR that is
+/// not already cached gets `504 Gateway Timeout` instead of being generated.
+async fn try_local_nar(
     state: &AppState,
     hash: &str,
     expected_nar_hash: &str,
@@ -269,57 +274,68 @@ async fn try_local_store_nar(
         Ok(h) => h,
         Err(_) => return (StatusCode::NOT_FOUND, "Not found").into_response(),
     };
-    let path_info = match state.nix.find_path_info(&store_hash).await {
-        Ok(Some(info)) => info,
-        Ok(None) => return (StatusCode::NOT_FOUND, "Not found").into_response(),
-        Err(e) => {
-            tracing::warn!("Failed to query Nix database for {}: {}", hash, e);
-            return (StatusCode::NOT_FOUND, "Not found").into_response();
-        }
-    };
 
-    let store_path = PathBuf::from(&path_info.path);
-
-    // Verify the local NarHash matches what the URL claims
-    if path_info.nar_hash.to_hex() != expected_nar_hash {
-        tracing::debug!(
-            "Local NarHash mismatch for {}: expected {}, got {}",
-            hash,
-            expected_nar_hash,
-            path_info.nar_hash.to_hex()
-        );
-        return (StatusCode::NOT_FOUND, "Not found").into_response();
-    }
-
-    let cached = if only_if_cached {
-        match state.nar_cache.get(hash).await {
-            Some(cached) => cached,
-            None => return (StatusCode::GATEWAY_TIMEOUT, "Not cached").into_response(),
-        }
-    } else {
-        match state.nar_cache.ensure(hash, &store_path).await {
-            Ok(cached) => cached,
+    let hit = match state.nar_cache.get(hash).await {
+        Some(cached) => match state.nar_cache.open(&cached).await {
+            Ok(opened) => {
+                opened.filter(|(narinfo, _)| narinfo.nar_hash.to_hex() == expected_nar_hash)
+            }
             Err(e) => {
-                tracing::error!("Failed to generate NAR for {}: {}", store_path.display(), e);
-                return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to generate NAR")
-                    .into_response();
+                tracing::error!("Failed to open cached NAR for {}: {:#}", hash, e);
+                return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to open NAR").into_response();
+            }
+        },
+        None => None,
+    };
+    let (narinfo, mut file) = match hit {
+        Some(opened) => opened,
+        None => {
+            let path_info = match state.nix.find_path_info(&store_hash).await {
+                Ok(Some(info)) => info,
+                Ok(None) => return (StatusCode::NOT_FOUND, "Not found").into_response(),
+                Err(e) => {
+                    tracing::warn!("Failed to query Nix database for {}: {}", hash, e);
+                    return (StatusCode::NOT_FOUND, "Not found").into_response();
+                }
+            };
+            if path_info.nar_hash.to_hex() != expected_nar_hash {
+                tracing::debug!(
+                    "Local NarHash mismatch for {}: expected {}, got {}",
+                    hash,
+                    expected_nar_hash,
+                    path_info.nar_hash.to_hex()
+                );
+                return (StatusCode::NOT_FOUND, "Not found").into_response();
+            }
+            if only_if_cached {
+                return (StatusCode::GATEWAY_TIMEOUT, "Not cached").into_response();
+            }
+            let cached = match state.nar_cache.ensure(&path_info).await {
+                Ok(cached) => cached,
+                Err(e) => {
+                    tracing::error!("Failed to generate NAR for {}: {:#}", path_info.path, e);
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to generate NAR")
+                        .into_response();
+                }
+            };
+            match state.nar_cache.open(&cached).await {
+                Ok(Some(opened)) => opened,
+                Ok(None) => {
+                    tracing::debug!("Cached NAR for {} evicted during open", hash);
+                    return (StatusCode::NOT_FOUND, "Not found").into_response();
+                }
+                Err(e) => {
+                    tracing::error!("Failed to open cached NAR for {}: {:#}", hash, e);
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to open NAR")
+                        .into_response();
+                }
             }
         }
     };
-    let mut file = match cached.open().await {
-        Ok(Some(file)) => file,
-        Ok(None) => {
-            tracing::debug!("Cached NAR for {} evicted during open", hash);
-            return (StatusCode::NOT_FOUND, "Not found").into_response();
-        }
-        Err(e) => {
-            tracing::error!("Failed to open cached NAR for {}: {}", hash, e);
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to open NAR").into_response();
-        }
-    };
 
-    let file_size = cached.file_size;
-    let file_hash = cached.file_hash.to_sri();
+    let store_path = &narinfo.store_path;
+    let file_size = narinfo.file_size;
+    let file_hash = narinfo.file_hash.to_sri();
 
     match range {
         Some((start, end)) => {
@@ -349,7 +365,7 @@ async fn try_local_store_nar(
             let content_range = format!("bytes {}-{}/{}", start, end, file_size);
             tracing::info!(
                 "Serving cached NAR for {} (range {}-{})",
-                store_path.display(),
+                store_path,
                 start,
                 end,
             );
@@ -367,7 +383,7 @@ async fn try_local_store_nar(
                 .into_response()
         }
         None => {
-            tracing::info!("Serving cached NAR for {}", store_path.display());
+            tracing::info!("Serving cached NAR for {}", store_path);
             let body = Body::from_stream(ReaderStream::new(file));
             let content_length = file_size.to_string();
             (
@@ -478,6 +494,7 @@ pub struct RescanResponse {
 /// POST /rescan - rescan store paths and insert hashes into bloom
 ///
 /// This endpoint is called by `ogygia iris push` after signing paths.
+/// Cached narinfo for the paths takes on their current signatures.
 /// Only indexes paths that are serveable (signed or content-addressed).
 pub async fn rescan(
     State(state): State<Arc<AppState>>,
@@ -499,9 +516,8 @@ pub async fn rescan(
             }
         };
 
-        // Query the Nix database and verify serveability
-        let serveable = match state.nix.is_path_serveable(&path_str).await {
-            Ok(s) => s,
+        let path_info = match state.nix.find_path_info(&hash).await {
+            Ok(info) => info.filter(|info| info.path == path_str),
             Err(e) => {
                 tracing::warn!(
                     "rescan: failed to query Nix database for {}: {}",
@@ -513,7 +529,19 @@ pub async fn rescan(
             }
         };
 
-        if !serveable {
+        if let Some(path_info) = &path_info
+            && let Err(e) = state.nar_cache.refresh_signatures(path_info).await
+        {
+            tracing::warn!(
+                "rescan: failed to refresh cached signatures of {}: {:#}",
+                path_str,
+                e
+            );
+            errors += 1;
+            continue;
+        }
+
+        if !path_info.as_ref().is_some_and(PathInfo::is_serveable) {
             tracing::warn!(
                 "rescan: path is not serveable (neither signed nor content-addressed): {}",
                 path_str
@@ -625,11 +653,21 @@ mod tests {
                     max_size_bytes: 0,
                 },
             };
-            let nar_cache = Arc::new(NarCache::new(&config.cache).await.unwrap());
+            let nix = ogygia_nixutils::Nix::in_memory(&[]).await.unwrap();
             let local_bloom = Arc::new(LocalBloom::new(0.01, 0.1));
             if bloom_ready {
                 local_bloom.finish_rebuild();
             }
+            let nar_cache = Arc::new(
+                NarCache::new(
+                    &config.cache,
+                    nix.clone(),
+                    Arc::clone(&local_bloom),
+                    tokio::sync::mpsc::channel(1).0,
+                )
+                .await
+                .unwrap(),
+            );
             Arc::new(AppState {
                 config: Arc::new(config),
                 local_bloom,
@@ -642,7 +680,7 @@ mod tests {
                 http_client: reqwest::Client::new(),
                 chunk_client: reqwest::Client::new(),
                 nar_cache,
-                nix: ogygia_nixutils::Nix::in_memory(&[]).await.unwrap(),
+                nix,
             })
         }
 
@@ -676,36 +714,41 @@ mod tests {
         }
     }
 
-    mod local_nar_only_if_cached {
+    mod local_cache {
         use std::time::Duration;
 
         use ogygia_nixutils::NarHash;
         use ogygia_nixutils::PathInfo;
-        use sha2::Digest;
-        use sha2::Sha256;
 
         use super::*;
-        use crate::bloom::local::LocalBloom;
         use crate::bloom::peers::PeerBlooms;
         use crate::config::CacheConfig;
-        use crate::nix::cache::NarCache;
+        use crate::nix::cache::testing::nar_cache;
+        use crate::nix::cache::testing::path_info;
+        use crate::nix::cache::testing::write_entry;
         use crate::server::create_router;
 
         const STORE_NAME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-test";
-        const CACHED_NAR: &[u8] = b"compressed nar";
+        const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const NAR: &[u8] = b"a NAR, as far as the cache can tell";
 
-        /// Serve a node whose store holds `STORE_NAME`, with its compressed
-        /// NAR already cached if `cached`. Returns the node's state, the
-        /// `/local/nar` URL for the path, and the cache directory.
-        async fn serve_node(cached: bool) -> (Arc<AppState>, String, tempfile::TempDir) {
+        struct Node {
+            state: Arc<AppState>,
+            url: String,
+            narinfo: Option<NarInfo>,
+            cache_dir: tempfile::TempDir,
+        }
+
+        /// Serve a node whose store holds `store` and whose cache holds the
+        /// NAR `NAR` of `STORE_NAME` with `cached`'s metadata, if given.
+        async fn serve_node(store: &[PathInfo], cached: Option<&PathInfo>) -> Node {
             let cache_dir = tempfile::tempdir().unwrap();
-            if cached {
-                std::fs::write(
-                    cache_dir.path().join(format!("{STORE_NAME}.nar.zst")),
-                    CACHED_NAR,
-                )
-                .unwrap();
-            }
+            let narinfo = match cached {
+                Some(info) => Some(write_entry(cache_dir.path(), info, NAR, true).await),
+                None => None,
+            };
+            let (nar_cache, local_bloom) = nar_cache(cache_dir.path(), store).await;
+            nar_cache.recover().await.unwrap();
             let config = crate::config::Config {
                 server: crate::config::ServerConfig {
                     listen: vec!["127.0.0.1:0".to_string()],
@@ -719,21 +762,9 @@ mod tests {
                     ..Default::default()
                 },
             };
-            let nar_cache = Arc::new(NarCache::new(&config.cache).await.unwrap());
-            nar_cache.recover().await.unwrap();
-            let nar_hash = NarHash::from_bytes([1; 32]);
-            let path_info = PathInfo {
-                path: format!("/nix/store/{STORE_NAME}"),
-                nar_hash,
-                nar_size: 1,
-                references: Vec::new(),
-                deriver: None,
-                signatures: Vec::new(),
-                ca: Some("fixed:sha256:test".to_string()),
-            };
             let state = Arc::new(AppState {
                 config: Arc::new(config),
-                local_bloom: Arc::new(LocalBloom::new(0.01, 0.1)),
+                local_bloom,
                 peer_blooms: Arc::new(PeerBlooms::new(
                     Duration::from_secs(300),
                     Duration::from_secs(600),
@@ -742,26 +773,123 @@ mod tests {
                 )),
                 http_client: reqwest::Client::new(),
                 chunk_client: reqwest::Client::new(),
-                nar_cache,
-                nix: ogygia_nixutils::Nix::in_memory(&[path_info]).await.unwrap(),
+                nar_cache: Arc::new(nar_cache),
+                nix: ogygia_nixutils::Nix::in_memory(store).await.unwrap(),
             });
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!(
-                "http://{}/local/nar/{}/{STORE_NAME}.nar.zst",
-                listener.local_addr().unwrap(),
-                nar_hash.to_hex(),
-            );
+            let url = format!("http://{}", listener.local_addr().unwrap());
             let router = create_router(Arc::clone(&state));
             tokio::spawn(async move { axum::serve(listener, router).await });
-            (state, url, cache_dir)
+            Node {
+                state,
+                url,
+                narinfo,
+                cache_dir,
+            }
+        }
+
+        fn client() -> reqwest::Client {
+            reqwest::Client::builder().no_proxy().build().unwrap()
+        }
+
+        fn nar_path(nar_hash: NarHash) -> String {
+            format!("{}/{STORE_NAME}.nar.zst", nar_hash.to_hex())
+        }
+
+        async fn compressed(node: &Node) -> Vec<u8> {
+            std::fs::read(node.cache_dir.path().join(format!("{STORE_NAME}.nar.zst"))).unwrap()
+        }
+
+        /// Narinfo and NARs, whole and ranged, are served from the cache
+        /// once the path has left the Nix store.
+        #[tokio::test]
+        async fn test_serves_cached_path_not_in_store() {
+            let node = serve_node(&[], Some(&path_info(STORE_NAME, NAR, true))).await;
+            let narinfo = node.narinfo.as_ref().unwrap();
+            let compressed = compressed(&node).await;
+
+            for route in ["", "local/"] {
+                let response = client()
+                    .get(format!("{}/{route}{HASH}.narinfo", node.url))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.text().await.unwrap(), narinfo.to_string());
+
+                let url = format!("{}/{route}nar/{}", node.url, nar_path(narinfo.nar_hash));
+                let response = client().get(&url).send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.bytes().await.unwrap(), compressed);
+
+                let response = client()
+                    .get(&url)
+                    .header("range", "bytes=2-5")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(response.bytes().await.unwrap(), compressed[2..=5]);
+            }
+        }
+
+        #[tokio::test]
+        async fn test_cached_nar_with_other_nar_hash_is_not_served() {
+            let node = serve_node(&[], Some(&path_info(STORE_NAME, NAR, true))).await;
+            let path = nar_path(path_info(STORE_NAME, b"another NAR", true).nar_hash);
+
+            let response = client()
+                .get(format!("{}/local/nar/{path}", node.url))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let response = client()
+                .get(format!("{}/nar/{path}", node.url))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn test_rescan_refreshes_cached_signatures() {
+            let signed = path_info(STORE_NAME, NAR, true);
+            let node = serve_node(
+                std::slice::from_ref(&signed),
+                Some(&path_info(STORE_NAME, NAR, false)),
+            )
+            .await;
+            assert!(node.narinfo.as_ref().unwrap().signatures.is_empty());
+
+            let response = client()
+                .post(format!("{}/rescan", node.url))
+                .header("content-type", "application/json")
+                .body(format!(r#"{{"paths":["{}"]}}"#, signed.path))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let narinfo = client()
+                .get(format!("{}/{HASH}.narinfo", node.url))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(narinfo.contains(&format!("Sig: {}", signed.signatures[0])));
+            let written = std::fs::read_to_string(
+                node.cache_dir.path().join(format!("{STORE_NAME}.narinfo")),
+            )
+            .unwrap();
+            assert_eq!(written, narinfo);
         }
 
         async fn head_only_if_cached(url: &str) -> reqwest::Response {
-            reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
+            client()
                 .head(url)
                 .header("cache-control", "only-if-cached")
                 .send()
@@ -771,27 +899,30 @@ mod tests {
 
         #[tokio::test]
         async fn test_head_only_if_cached_hit() {
-            let (_state, url, _cache_dir) = serve_node(true).await;
+            let node = serve_node(&[], Some(&path_info(STORE_NAME, NAR, true))).await;
+            let narinfo = node.narinfo.as_ref().unwrap();
+            let url = format!("{}/local/nar/{}", node.url, nar_path(narinfo.nar_hash));
             let response = head_only_if_cached(&url).await;
             assert_eq!(response.status(), StatusCode::OK);
-            let file_hash = NarHash::from_bytes(Sha256::digest(CACHED_NAR).into()).to_sri();
             assert_eq!(
                 response.headers()["x-ogygia-nar-file-hash"],
-                file_hash.as_str()
+                narinfo.file_hash.to_sri().as_str()
             );
             assert_eq!(
                 response.headers()["content-length"],
-                CACHED_NAR.len().to_string().as_str()
+                narinfo.file_size.to_string().as_str()
             );
         }
 
         #[tokio::test]
         async fn test_head_only_if_cached_miss_does_not_cache() {
-            let (state, url, cache_dir) = serve_node(false).await;
+            let info = path_info(STORE_NAME, NAR, true);
+            let node = serve_node(std::slice::from_ref(&info), None).await;
+            let url = format!("{}/local/nar/{}", node.url, nar_path(info.nar_hash));
             let response = head_only_if_cached(&url).await;
             assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-            assert!(state.nar_cache.get(&STORE_NAME[..32]).await.is_none());
-            assert_eq!(std::fs::read_dir(cache_dir.path()).unwrap().count(), 0);
+            assert!(node.state.nar_cache.get(HASH).await.is_none());
+            assert_eq!(std::fs::read_dir(node.cache_dir.path()).unwrap().count(), 0);
         }
     }
 }

@@ -19,19 +19,27 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::bloom::local::LocalBloom;
+use crate::nix::cache::NarCache;
 
 /// Store watcher that monitors /nix/store for path changes
 pub struct StoreWatcher {
     bloom: Arc<LocalBloom>,
+    nar_cache: Arc<NarCache>,
     nix: Nix,
     rebuild_tx: mpsc::Sender<()>,
 }
 
 impl StoreWatcher {
     /// Create a new store watcher with a channel for requesting rebuilds.
-    pub fn new(bloom: Arc<LocalBloom>, nix: Nix, rebuild_tx: mpsc::Sender<()>) -> Self {
+    pub fn new(
+        bloom: Arc<LocalBloom>,
+        nar_cache: Arc<NarCache>,
+        nix: Nix,
+        rebuild_tx: mpsc::Sender<()>,
+    ) -> Self {
         Self {
             bloom,
+            nar_cache,
             nix,
             rebuild_tx,
         }
@@ -127,16 +135,43 @@ impl StoreWatcher {
 
     /// Process a removed store path
     fn process_remove(&self, store_path: &str) {
-        self.bloom.mark_deletion();
-        tracing::debug!("Noted store path removal: {}", store_path);
-
-        if self.bloom.needs_rebuild() {
-            tracing::info!(
-                "Bloom filter deletion threshold exceeded ({} deletions / {} elements), requesting rebuild",
-                self.bloom.deletion_count(),
-                self.bloom.element_count(),
-            );
-            let _ = self.rebuild_tx.try_send(());
+        if let Ok(hash) = StoreHash::from_store_path(store_path)
+            && self.nar_cache.contains(hash.as_str())
+        {
+            tracing::debug!("Store path removed but still cached: {}", store_path);
+            return;
         }
+        self.bloom.record_deletion(&self.rebuild_tx);
+        tracing::debug!("Noted store path removal: {}", store_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nix::cache::testing::nar_cache;
+    use crate::nix::cache::testing::path_info;
+    use crate::nix::cache::testing::write_entry;
+
+    /// Removing a store path counts as a bloom deletion only if the path is
+    /// not cached.
+    #[tokio::test]
+    async fn test_removal_of_cached_path_is_not_a_deletion() {
+        let cached = path_info("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cached", b"a", true);
+        let dir = tempfile::tempdir().unwrap();
+        write_entry(dir.path(), &cached, b"a", true).await;
+        let (cache, bloom) = nar_cache(dir.path(), &[]).await;
+        cache.recover().await.unwrap();
+        let watcher = StoreWatcher::new(
+            Arc::clone(&bloom),
+            Arc::new(cache),
+            Nix::in_memory(&[]).await.unwrap(),
+            mpsc::channel(1).0,
+        );
+
+        watcher.process_remove(&cached.path);
+        assert_eq!(bloom.deletion_count(), 0);
+        watcher.process_remove("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gone");
+        assert_eq!(bloom.deletion_count(), 1);
     }
 }
