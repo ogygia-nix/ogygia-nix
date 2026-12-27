@@ -1,16 +1,21 @@
-# Attributes are reached in the order their names were first read, so rev and
-# foo come before url.
+# Attributes are reached in the order their names were first interned. Nix
+# interns name and url at startup, name first, and rev before foo here, so the
+# throw in each set is reached before the error tryEval could not catch.
 let
   caught = e: !(builtins.tryEval e).success;
 in
 map caught [
   (fetchGit {
-    rev = throw "x";
-    foo = 1;
-    url = "a";
+    rev = [ ];
+    url = throw "x";
   })
   (fetchGit {
-    foo = throw "x";
-    url = "";
+    url = "a";
+    name = throw "x";
+  })
+  (fetchGit {
+    foo = [ ];
+    rev = throw "x";
+    url = "https://example.com/a";
   })
 ]

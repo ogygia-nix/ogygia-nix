@@ -289,7 +289,7 @@ fn segments(path: &[u8]) -> Vec<Vec<u8>> {
 }
 
 fn is_rev(s: &[u8]) -> bool {
-    s.len() == 40 && s.iter().all(u8::is_ascii_hexdigit)
+    matches!(s.len(), 40 | 64) && s.iter().all(u8::is_ascii_hexdigit)
 }
 
 /// A `path:` reference to `path`, or a bare absolute path unless `decode`.
@@ -379,9 +379,16 @@ fn forge_ref(ty: &[u8], path: &[u8], mut params: Params, shown: &str) -> Result<
         ref_ = Some(r);
     }
     if let Some(r) = params.remove(&b"rev"[..]) {
-        let s = String::from_utf8_lossy(&r);
-        crate::store::parse_hash(&s, Some(crate::store::HashAlgo::Sha1))
-            .map_err(|e| e.to_string())?;
+        if !matches!(r.len(), 40 | 64) {
+            return Err(format!(
+                "invalid git hash '{}': expected 40 or 64 hex characters, but got {}",
+                String::from_utf8_lossy(&r),
+                r.len()
+            ));
+        }
+        if !r.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid character in Base16 string: ''".to_owned());
+        }
         if rev.is_some() {
             return Err(format!("URL '{shown}' contains multiple commit hashes"));
         }
