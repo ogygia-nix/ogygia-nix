@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
-use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +42,7 @@ use chrono::Utc;
 use git2::Oid;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
@@ -136,11 +137,10 @@ struct TipCert {
 /// failures are retried on the next recompute.
 #[derive(Default)]
 struct Memo {
-    /// `(host, commit) -> cert store path` (`None` = nebula disabled there).
-    cert_paths: HashMap<(String, Oid), Option<PathBuf>>,
-    /// `cert store path -> notAfter`. Keyed on the cert's content, so a re-sign
-    /// (new expiry) is a new path and re-parses.
-    expiries: HashMap<PathBuf, DateTime<Utc>>,
+    /// `(host, commit) -> cert` (`None` = nebula disabled there).
+    certs: HashMap<(String, Oid), Option<String>>,
+    /// `cert -> notAfter`, so a re-sign (new expiry) re-parses.
+    expiries: HashMap<String, DateTime<Utc>>,
     /// `(host, commit) -> validitySecs`.
     validities: HashMap<(String, Oid), u64>,
 }
@@ -279,24 +279,24 @@ async fn resolve_pin(
     memo: &mut Memo,
 ) -> Result<Option<DateTime<Utc>>> {
     let key = (host.to_string(), oid);
-    let cert_path = match memo.cert_paths.get(&key) {
+    let cert = match memo.certs.get(&key) {
         Some(cached) => cached.clone(),
         None => {
-            let resolved = eval_cert_path(repo, oid, host).await?;
-            memo.cert_paths.insert(key, resolved.clone());
+            let resolved = eval_cert(repo, oid, host).await?;
+            memo.certs.insert(key, resolved.clone());
             resolved
         }
     };
 
-    let Some(cert_path) = cert_path else {
+    let Some(cert) = cert else {
         return Ok(None);
     };
 
-    if let Some(expiry) = memo.expiries.get(&cert_path) {
+    if let Some(expiry) = memo.expiries.get(&cert) {
         return Ok(Some(*expiry));
     }
-    let expiry = cert_not_after(&cert_path).await?;
-    memo.expiries.insert(cert_path, expiry);
+    let expiry = cert_not_after(&cert).await?;
+    memo.expiries.insert(cert, expiry);
     Ok(Some(expiry))
 }
 
@@ -470,14 +470,6 @@ fn nebula_cert_bin() -> &'static str {
     option_env!("OGYGIA_NEBULA_CERT_BIN").unwrap_or("nebula-cert")
 }
 
-/// The subset of `ogygia.nebula` we evaluate for a deployed commit.
-#[derive(Debug, Deserialize)]
-struct CertEval {
-    enable: bool,
-    #[serde(rename = "certPath")]
-    cert_path: Option<String>,
-}
-
 /// The subset of `ogygia.nebula` we evaluate for the validity policy.
 #[derive(Debug, Deserialize)]
 struct ValidityEval {
@@ -499,15 +491,19 @@ struct CertDetails {
     not_after: DateTime<Utc>,
 }
 
-/// The store path of a host's certificate at a commit, or `None` when the host
-/// has nebula disabled or unconfigured there (no cert to track).
-async fn eval_cert_path(repo: &Path, rev: Oid, host: &str) -> Result<Option<PathBuf>> {
-    let eval: CertEval =
-        nix_eval(repo, rev, host, "cfg: { inherit (cfg) enable certPath; }").await?;
-    if !eval.enable {
-        return Ok(None);
-    }
-    Ok(eval.cert_path.map(PathBuf::from))
+/// A host's certificate at a commit, or `None` when the host has nebula
+/// disabled or unconfigured there (no cert to track).
+async fn eval_cert(repo: &Path, rev: Oid, host: &str) -> Result<Option<String>> {
+    // The cert is read during evaluation because the store path `nix eval`
+    // prints for `certPath` need not exist: Nix may never copy the flake's
+    // source into the store.
+    nix_eval(
+        repo,
+        rev,
+        host,
+        "cfg: if cfg.enable && cfg.certPath != null then builtins.readFile cfg.certPath else null",
+    )
+    .await
 }
 
 /// A host's configured certificate validity period at `rev`, or `None` when the
@@ -524,37 +520,39 @@ async fn eval_validity_secs(repo: &Path, rev: Oid, host: &str) -> Result<Option<
 }
 
 /// Read a signed Nebula certificate's expiry via `nebula-cert print -json`.
-async fn cert_not_after(cert: &Path) -> Result<DateTime<Utc>> {
-    let output = Command::new(nebula_cert_bin())
-        .arg("print")
-        .arg("-json")
-        .arg("-path")
-        .arg(cert)
-        .output()
-        .await
+async fn cert_not_after(cert: &str) -> Result<DateTime<Utc>> {
+    let mut child = Command::new(nebula_cert_bin())
+        .args(["print", "-json", "-path", "/dev/stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("failed to spawn nebula-cert print")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("nebula-cert print has no stdin")?;
+    stdin
+        .write_all(cert.as_bytes())
+        .await
+        .context("failed to write the cert to nebula-cert print")?;
+    drop(stdin);
+    let output = child
+        .wait_with_output()
+        .await
+        .context("failed to wait for nebula-cert print")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!(
-            "nebula-cert print {} failed: {}",
-            cert.display(),
-            stderr.trim()
-        ));
+        return Err(anyhow!("nebula-cert print failed: {}", stderr.trim()));
     }
 
-    let printed: Vec<CertPrint> = serde_json::from_slice(&output.stdout).with_context(|| {
-        format!(
-            "failed to parse nebula-cert print output for {}",
-            cert.display()
-        )
-    })?;
-    let first = printed.into_iter().next().ok_or_else(|| {
-        anyhow!(
-            "nebula-cert print returned no certificates for {}",
-            cert.display()
-        )
-    })?;
+    let printed: Vec<CertPrint> = serde_json::from_slice(&output.stdout)
+        .context("failed to parse nebula-cert print output")?;
+    let first = printed
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("nebula-cert print returned no certificates"))?;
     Ok(first.details.not_after)
 }
 
@@ -763,6 +761,53 @@ mod tests {
         assert_eq!(
             levels,
             vec![AlertLevel::Critical, AlertLevel::Warning, AlertLevel::Info]
+        );
+    }
+
+    async fn nebula_cert(dir: &Path, args: &[&str]) {
+        let status = Command::new(nebula_cert_bin())
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "nebula-cert {args:?} failed");
+    }
+
+    #[tokio::test]
+    async fn reads_not_after_from_cert_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        nebula_cert(dir.path(), &["ca", "-name", "ca", "-duration", "48h"]).await;
+        nebula_cert(
+            dir.path(),
+            &["keygen", "-out-key", "h.key", "-out-pub", "h.pub"],
+        )
+        .await;
+        nebula_cert(
+            dir.path(),
+            &[
+                "sign",
+                "-ca-crt",
+                "ca.crt",
+                "-ca-key",
+                "ca.key",
+                "-name",
+                "h",
+                "-in-pub",
+                "h.pub",
+                "-networks",
+                "10.0.0.1/24",
+                "-duration",
+                "24h",
+            ],
+        )
+        .await;
+        let cert = std::fs::read_to_string(dir.path().join("h.crt")).unwrap();
+
+        let not_after = cert_not_after(&cert).await.unwrap();
+        let remaining = not_after - Utc::now();
+        assert!(
+            remaining > chrono::Duration::hours(23) && remaining <= chrono::Duration::hours(24)
         );
     }
 }
