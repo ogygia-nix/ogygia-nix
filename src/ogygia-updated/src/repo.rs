@@ -99,10 +99,27 @@ impl Repo {
     /// have landed, so its presence on `revision` fails too, as does a
     /// `revision` the clone has never fetched.
     pub fn changes_landed(&self, revision: Oid, tip: Oid) -> Result<bool> {
-        if self.inner.find_commit(revision).is_err() {
-            return Ok(false);
-        }
+        Ok(self.contains(revision) && self.missing_changes(revision, tip)?.is_empty())
+    }
 
+    /// Whether the clone has `commit`.
+    pub fn contains(&self, commit: Oid) -> bool {
+        self.inner.find_commit(commit).is_ok()
+    }
+
+    /// First line of `commit`'s message.
+    pub fn summary(&self, commit: Oid) -> Result<String> {
+        let commit = self
+            .inner
+            .find_commit(commit)
+            .with_context(|| format!("finding commit {commit}"))?;
+        Ok(String::from_utf8_lossy(commit.summary_bytes().unwrap_or_default()).into_owned())
+    }
+
+    /// Commits on `revision` with no counterpart on `tip`, by hash or by
+    /// change-id, newest first. The scan is bounded, so a very long list may
+    /// be cut short, but it is only empty if nothing is missing.
+    pub fn missing_changes(&self, revision: Oid, tip: Oid) -> Result<Vec<Oid>> {
         // Change-ids carried by the branch, bounded to the history since
         // the two diverged so an unrelated older change can't match.
         let base = self.inner.merge_base(revision, tip).ok();
@@ -131,21 +148,23 @@ impl Repo {
         deployed_walk
             .hide(tip)
             .context("hiding commits already on the branch")?;
+        let mut missing = Vec::new();
         for (scanned, oid) in deployed_walk.enumerate() {
-            if scanned >= MAX_LANDED_SCAN {
-                return Ok(false);
-            }
             let oid = oid.context("walking the deployed revision")?;
+            if scanned >= MAX_LANDED_SCAN {
+                missing.push(oid);
+                break;
+            }
             let commit = self
                 .inner
                 .find_commit(oid)
                 .with_context(|| format!("finding commit {oid}"))?;
             match change_id(&commit) {
                 Some(id) if landed.contains(&id) => {}
-                _ => return Ok(false),
+                _ => missing.push(oid),
             }
         }
-        Ok(true)
+        Ok(missing)
     }
 
     /// Force the working tree onto `commit` with a detached HEAD, leaving

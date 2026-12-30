@@ -62,11 +62,15 @@ pub enum Request {
     /// Trial `branch`: pin its tip and hold the host there until `timeout`
     /// seconds pass (no timeout if `None`), the commit merges, or an
     /// update supersedes it. `persist` also makes it the boot default, so
-    /// a reboot does not end it.
+    /// a reboot does not end it. Refused if the tip lacks changes the host
+    /// is running, unless `allow_backwards`.
     Canary {
         branch: String,
         timeout: Option<u64>,
         persist: bool,
+        // Absent from clients that predate it.
+        #[serde(default)]
+        allow_backwards: bool,
     },
     /// Report the current or most-recent canary without running a cycle.
     CanaryStatus,
@@ -355,6 +359,7 @@ mod tests {
                     branch: "feature".to_string(),
                     timeout: Some(3600),
                     persist: true,
+                    allow_backwards: false,
                 }
             );
             events.finish(Err(Failure {
@@ -405,6 +410,7 @@ mod tests {
             branch: "feature".to_string(),
             timeout: Some(3600),
             persist: true,
+            allow_backwards: false,
         };
         let error = Connection::send(&socket_path, &request)
             .unwrap()
@@ -418,6 +424,26 @@ mod tests {
             .unwrap();
         assert!(matches!(reply, Reply::CanaryStatus { state: None, .. }));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_canary_request_from_an_older_client_does_not_allow_backwards() {
+        let request: Request = serde_json::from_value(json!({
+            "command": "canary",
+            "branch": "feature",
+            "timeout": 3600,
+            "persist": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            request,
+            Request::Canary {
+                branch: "feature".to_string(),
+                timeout: Some(3600),
+                persist: true,
+                allow_backwards: false,
+            }
+        );
     }
 
     #[test]
