@@ -108,6 +108,7 @@ fn main() -> Result<()> {
             },
         };
 
+        let started = Utc::now();
         let result = ogygia_updated::run_once(&config, trigger.clone(), &events);
         match &result {
             Ok(outcome) => info!(?outcome, "update cycle finished"),
@@ -133,7 +134,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
 
-        schedule.ran(&config.daemon, &trigger, Instant::now());
+        schedule.ran(&config.daemon, &trigger, started, Instant::now());
     }
 }
 
