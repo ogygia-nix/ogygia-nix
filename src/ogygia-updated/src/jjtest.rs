@@ -84,6 +84,24 @@ impl Jj {
         self.run(&["rebase", "-r", revision, "-d", destination]);
     }
 
+    /// Drop `revision`, rebasing what was on top of it onto its parent.
+    pub fn abandon(&self, revision: &str) {
+        self.run(&["abandon", revision]);
+    }
+
+    /// Fold `revision` into `destination`, which keeps its own message and
+    /// change-id while `revision`'s change-id disappears.
+    pub fn fold(&self, revision: &str, destination: &str) {
+        self.run(&[
+            "squash",
+            "--from",
+            revision,
+            "--into",
+            destination,
+            "--use-destination-message",
+        ]);
+    }
+
     /// Merge `revision` into `main` with a merge commit, leaving main's new
     /// tip unpushed. A merge commit keeps the branch's commits verbatim, so
     /// only their change-ids tie them to what the host was deployed on.

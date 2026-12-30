@@ -80,6 +80,10 @@ struct CanaryArgs {
     #[arg(long)]
     persist: bool,
 
+    /// Start the trial even if it drops commits this host is running
+    #[arg(long)]
+    allow_backwards: bool,
+
     #[command(subcommand)]
     command: Option<CanaryCommand>,
 }
@@ -163,6 +167,7 @@ impl CanaryArgs {
                     branch,
                     timeout,
                     persist: self.persist,
+                    allow_backwards: self.allow_backwards,
                 })
             }
         }

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use chrono::DateTime;
 use chrono::Utc;
 use git2::Oid;
@@ -96,11 +97,13 @@ pub enum Trigger {
     /// An operator asked to trial `branch`. Its tip is pinned now and the
     /// host is held there until the timeout elapses, the commit merges, or
     /// a manual update supersedes it. `persist` makes the trial the boot
-    /// default so it also survives a reboot.
+    /// default so it also survives a reboot. A tip lacking changes the host
+    /// is running is refused unless `allow_backwards`.
     StartCanary {
         branch: String,
         timeout: Option<Duration>,
         persist: bool,
+        allow_backwards: bool,
     },
 }
 
@@ -135,6 +138,7 @@ fn run(
             branch,
             timeout,
             persist,
+            allow_backwards,
         } => {
             let expires_at = timeout.map(|d| now + chrono::Duration::seconds(d.as_secs() as i64));
             let hold = if persist {
@@ -144,6 +148,9 @@ fn run(
                     boot_id: boot_id.to_string(),
                 }
             };
+            if !allow_backwards {
+                ensure_forwards(config, &repo, main_tip, &branch)?;
+            }
             start_canary(config, system, &repo, main_tip, &branch, expires_at, hold)
         }
         Trigger::Manual => {
@@ -243,6 +250,71 @@ fn scheduled(
         commit: commit.to_string(),
         next_boot: next_boot.to_string(),
     })
+}
+
+/// Fail if moving the host onto `branch`'s tip would drop changes it is
+/// running, naming them and why they are missing.
+fn ensure_forwards(config: &Config, repo: &Repo, main_tip: Oid, branch: &str) -> Result<()> {
+    let commit = repo.tip(branch)?;
+    let current = read_revision(&config.host.current_revision_path)?;
+    if on_branch(repo, current, commit)? {
+        return Ok(());
+    }
+
+    let mut message = format!(
+        "refusing to move this host backwards or sideways onto {branch} ({})",
+        short(commit)
+    );
+    if repo.contains(current) {
+        let tracked = &config.repo.branch;
+        let mut from_tracked = Vec::new();
+        let mut others = Vec::new();
+        for oid in repo.missing_changes(current, commit)? {
+            if repo.is_ancestor(oid, main_tip)? {
+                from_tracked.push(oid);
+            } else {
+                others.push(oid);
+            }
+        }
+        if !from_tracked.is_empty() {
+            message += &format!(
+                "\n{branch} is based on an older {tracked} than this host is running; rebase it \
+                 to pick up:{}",
+                list_commits(repo, &from_tracked)?
+            );
+        }
+        if !others.is_empty() {
+            message += &format!(
+                "\nthis host is running changes whose change IDs are not in {branch}; they were \
+                 dropped, squashed into another change, or never part of it:{}",
+                list_commits(repo, &others)?
+            );
+        }
+    } else {
+        message += &format!(
+            "\nthis host is running {}, which is not in the repository, so what would be lost is \
+             unknown",
+            short(current)
+        );
+    }
+    bail!("{message}\nuse --allow-backwards to trial it anyway");
+}
+
+/// One indented line per commit, cut short after the first few.
+fn list_commits(repo: &Repo, commits: &[Oid]) -> Result<String> {
+    const SHOWN: usize = 10;
+    let mut list = String::new();
+    for &commit in commits.iter().take(SHOWN) {
+        list += &format!("\n  {} {}", short(commit), repo.summary(commit)?);
+    }
+    if commits.len() > SHOWN {
+        list += "\n  and more";
+    }
+    Ok(list)
+}
+
+fn short(commit: Oid) -> String {
+    commit.to_string()[..12].to_string()
 }
 
 /// Pin `branch`'s tip and hold the host on it. A `Persistent` hold trades
@@ -446,7 +518,7 @@ fn on_branch(repo: &Repo, revision: Oid, tip: Oid) -> Result<bool> {
         return Ok(true);
     }
     if repo.changes_landed(revision, tip)? {
-        info!(%revision, "deployed changes have all landed on the tracked branch");
+        info!(%revision, "deployed changes have all landed on the branch");
         return Ok(true);
     }
     Ok(false)
@@ -1069,6 +1141,7 @@ mod tests {
                 branch: "canary".to_string(),
                 timeout: Some(Duration::from_secs(86400)),
                 persist: false,
+                allow_backwards: false,
             },
         )
         .unwrap();
@@ -1112,6 +1185,89 @@ mod tests {
         ));
     }
 
+    fn canary_trigger(branch: &str, allow_backwards: bool) -> Trigger {
+        Trigger::StartCanary {
+            branch: branch.to_string(),
+            timeout: None,
+            persist: false,
+            allow_backwards,
+        }
+    }
+
+    #[test]
+    fn a_canary_lacking_the_running_revision_needs_allow_backwards() {
+        let (fixture, origin, initial) = Fixture::new();
+        let second = commit(&origin, "main", &[initial], "second");
+        let running = commit(&origin, "running", &[second], "running");
+        let stale = commit(&origin, "stale", &[initial], "stale");
+        origin
+            .reference("refs/heads/behind", second, true, "test")
+            .unwrap();
+        fixture.set_current(running);
+        fixture.set_next_boot(second);
+        store_active(&fixture.config, running, None);
+        let state = fs::read(fixture.config.canary_state_path()).unwrap();
+
+        for branch in ["stale", "behind"] {
+            let system = MockSystem::default();
+            let error = run(
+                &fixture.config,
+                &system,
+                now(),
+                BOOT,
+                canary_trigger(branch, false),
+            )
+            .unwrap_err();
+
+            assert!(error.to_string().contains("--allow-backwards"), "{error:#}");
+            // The trial already running is left as it was.
+            assert!(system.calls.borrow().is_empty());
+            assert_eq!(fs::read(fixture.config.canary_state_path()).unwrap(), state);
+        }
+
+        let outcome = run(
+            &fixture.config,
+            &MockSystem::default(),
+            now(),
+            BOOT,
+            canary_trigger("stale", true),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            Outcome::CanaryStarted { commit, .. } if commit == stale.to_string()
+        ));
+    }
+
+    #[test]
+    fn a_canary_whose_running_revision_is_unknown_is_refused() {
+        let (fixture, origin, initial) = Fixture::new();
+        let side = commit(&origin, "canary", &[initial], "side");
+        fixture.set_current(Oid::from_str(&"1".repeat(40)).unwrap());
+        fixture.set_next_boot(initial);
+
+        let system = MockSystem::default();
+        let error = run(
+            &fixture.config,
+            &system,
+            now(),
+            BOOT,
+            canary_trigger("canary", false),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "refusing to move this host backwards or sideways onto canary ({})\n\
+                 this host is running 111111111111, which is not in the repository, so what \
+                 would be lost is unknown\n\
+                 use --allow-backwards to trial it anyway",
+                short(side)
+            )
+        );
+        assert!(system.calls.borrow().is_empty());
+    }
+
     #[test]
     fn new_host_canary_skips_a_missing_boot_floor() {
         let (fixture, origin, initial) = Fixture::new();
@@ -1137,6 +1293,7 @@ mod tests {
                 branch: "canary".to_string(),
                 timeout: Some(Duration::from_secs(86400)),
                 persist: false,
+                allow_backwards: true,
             },
         )
         .unwrap();
@@ -1180,6 +1337,7 @@ mod tests {
                 branch: "canary".to_string(),
                 timeout: None,
                 persist: true,
+                allow_backwards: false,
             },
         )
         .unwrap();
@@ -1508,6 +1666,7 @@ mod tests {
                 branch: branch.to_string(),
                 timeout: None,
                 persist: false,
+                allow_backwards: false,
             },
         )
         .unwrap();
@@ -1659,5 +1818,170 @@ mod tests {
             }
         );
         assert_eq!(finish_reason(&fixture.config), FinishReason::Merged);
+    }
+
+    #[test]
+    fn a_rewritten_jj_canary_can_be_trialled_again() {
+        let (fixture, jj) = Fixture::jj();
+        jj.commit("main", "canary change", "canary");
+        jj.set_bookmark("jj/blah", "@");
+        jj.push("jj/blah");
+        let pinned = apply_canary(&fixture, &jj, "jj/blah");
+
+        jj.squash_into("jj/blah", "amended");
+        let rewritten = jj.push("jj/blah");
+        assert_ne!(rewritten, pinned);
+
+        let outcome = run(
+            &fixture.config,
+            &MockSystem::default(),
+            now(),
+            BOOT,
+            canary_trigger("jj/blah", false),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            Outcome::CanaryStarted { commit, .. } if commit == rewritten.to_string()
+        ));
+    }
+
+    #[test]
+    fn a_jj_canary_can_follow_one_that_landed_as_a_later_version() {
+        let (fixture, jj) = Fixture::jj();
+        jj.commit("main", "canary change", "canary");
+        jj.set_bookmark("jj/blah", "@");
+        jj.push("jj/blah");
+        apply_canary(&fixture, &jj, "jj/blah");
+
+        // Based on main before the running change landed, so it lacks it.
+        jj.commit("main", "next", "next");
+        jj.set_bookmark("jj/next", "@");
+        jj.push("jj/next");
+        run(
+            &fixture.config,
+            &MockSystem::default(),
+            now(),
+            BOOT,
+            canary_trigger("jj/next", false),
+        )
+        .unwrap_err();
+
+        // Only the amended version ever lands, never the commit that runs.
+        jj.squash_into("jj/blah", "amended");
+        jj.push("jj/blah");
+        jj.merge_into_main("jj/blah", "merge jj/blah");
+        jj.push("main");
+        jj.rebase("jj/next", "main");
+        let next = jj.push("jj/next");
+
+        let outcome = run(
+            &fixture.config,
+            &MockSystem::default(),
+            now(),
+            BOOT,
+            canary_trigger("jj/next", false),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            Outcome::CanaryStarted { commit, .. } if commit == next.to_string()
+        ));
+    }
+
+    /// Canary `branch` on the fixture's host, which must be refused without
+    /// the flag and start with it. Returns the refusal.
+    fn refused_until_allowed(fixture: &Fixture, branch: &str) -> String {
+        let start = |allow_backwards| {
+            run(
+                &fixture.config,
+                &MockSystem::default(),
+                now(),
+                BOOT,
+                canary_trigger(branch, allow_backwards),
+            )
+        };
+        let error = start(false).unwrap_err();
+        assert!(matches!(start(true), Ok(Outcome::CanaryStarted { .. })));
+        error.to_string()
+    }
+
+    /// A host trialling `jj/stack`, a `lower` change with an `upper` one on
+    /// top. Returns the commit `lower` was deployed as.
+    fn apply_stack(fixture: &Fixture, jj: &Jj) -> Oid {
+        jj.commit("main", "lower", "lower");
+        jj.set_bookmark("lower", "@");
+        let lower = jj.push("lower");
+        jj.commit("lower", "upper", "upper");
+        jj.set_bookmark("jj/stack", "@");
+        jj.push("jj/stack");
+        apply_canary(fixture, jj, "jj/stack");
+        lower
+    }
+
+    #[test]
+    fn rebasing_a_jj_canary_onto_an_older_main_names_the_lost_commits() {
+        let (fixture, jj) = Fixture::jj();
+        jj.commit("main", "newer main", "newer");
+        jj.set_bookmark("main", "@");
+        let newer = jj.push("main");
+        jj.commit("main", "canary change", "canary");
+        jj.set_bookmark("jj/blah", "@");
+        jj.push("jj/blah");
+        apply_canary(&fixture, &jj, "jj/blah");
+
+        jj.rebase("jj/blah", "main-");
+        let tip = jj.push("jj/blah");
+
+        assert_eq!(
+            refused_until_allowed(&fixture, "jj/blah"),
+            format!(
+                "refusing to move this host backwards or sideways onto jj/blah ({})\n\
+                 jj/blah is based on an older main than this host is running; rebase it to pick \
+                 up:\n  {} newer main\n\
+                 use --allow-backwards to trial it anyway",
+                short(tip),
+                short(newer)
+            )
+        );
+    }
+
+    fn missing_lower(tip: Oid, lower: Oid) -> String {
+        format!(
+            "refusing to move this host backwards or sideways onto jj/stack ({})\n\
+             this host is running changes whose change IDs are not in jj/stack; they were \
+             dropped, squashed into another change, or never part of it:\n  {} lower\n\
+             use --allow-backwards to trial it anyway",
+            short(tip),
+            short(lower)
+        )
+    }
+
+    #[test]
+    fn dropping_a_commit_from_a_jj_canary_stack_names_it() {
+        let (fixture, jj) = Fixture::jj();
+        let lower = apply_stack(&fixture, &jj);
+
+        jj.abandon("jj/stack-");
+        let tip = jj.push("jj/stack");
+
+        assert_eq!(
+            refused_until_allowed(&fixture, "jj/stack"),
+            missing_lower(tip, lower)
+        );
+    }
+
+    #[test]
+    fn squashing_a_jj_canary_stack_together_names_the_folded_commit() {
+        let (fixture, jj) = Fixture::jj();
+        let lower = apply_stack(&fixture, &jj);
+
+        jj.fold("jj/stack-", "jj/stack");
+        let tip = jj.push("jj/stack");
+
+        assert_eq!(
+            refused_until_allowed(&fixture, "jj/stack"),
+            missing_lower(tip, lower)
+        );
     }
 }

@@ -87,11 +87,13 @@ fn main() -> Result<()> {
                     branch,
                     timeout,
                     persist,
+                    allow_backwards,
                 } => {
                     info!(
                         branch,
                         ?timeout,
                         persist,
+                        allow_backwards,
                         "canary requested over the control socket"
                     );
                     (
@@ -99,6 +101,7 @@ fn main() -> Result<()> {
                             branch,
                             timeout: timeout.map(Duration::from_secs),
                             persist,
+                            allow_backwards,
                         },
                         events,
                     )
