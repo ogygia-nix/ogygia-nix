@@ -18,6 +18,7 @@ mod canary;
 mod config;
 mod engine;
 mod repo;
+mod schedule;
 mod system;
 
 #[cfg(test)]
@@ -32,4 +33,5 @@ pub use config::DEFAULT_CONFIG_PATH;
 pub use engine::Outcome;
 pub use engine::Trigger;
 pub use engine::run_once;
+pub use schedule::Schedule;
 pub use system::Activation;

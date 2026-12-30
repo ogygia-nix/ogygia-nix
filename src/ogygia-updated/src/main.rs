@@ -4,6 +4,7 @@ use std::sync::mpsc;
 use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Result;
 use anyhow::bail;
@@ -12,13 +13,13 @@ use clap::Parser;
 use ogygia_updated::CanaryState;
 use ogygia_updated::Config;
 use ogygia_updated::Outcome;
+use ogygia_updated::Schedule;
 use ogygia_updated::Trigger;
 use ogygia_updated::control;
 use ogygia_updated::control::Events;
 use ogygia_updated::control::Failure;
 use ogygia_updated::control::Reply;
 use ogygia_updated::control::Request;
-use rand::RngExt;
 use tracing::error;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -51,14 +52,13 @@ fn main() -> Result<()> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || control::listen(listener, sender));
 
-    // Wait out the initial delay or the interval between cycles, but run
-    // immediately when a command arrives — and never sleep past an active
-    // canary's deadline, so it is reverted on time.
-    let mut wait = wait_duration(
-        &config,
-        Duration::from_secs(config.daemon.initial_delay_seconds),
-    );
+    let mut schedule = Schedule::new(&config.daemon, Instant::now());
     loop {
+        // Unreadable state counts as no canary, as it does to a cycle.
+        let canary = CanaryState::load(&config.canary_state_path())
+            .ok()
+            .flatten();
+        let wait = schedule.wait(canary.as_ref(), Instant::now(), Utc::now());
         let received = match receiver.recv_timeout(wait) {
             Ok(pair) => Some(pair),
             Err(RecvTimeoutError::Timeout) => None,
@@ -72,7 +72,6 @@ fn main() -> Result<()> {
                 // running a cycle.
                 Request::CanaryStatus => {
                     events.finish(canary_status(&config).map_err(|error| Failure::from(&error)));
-                    wait = wait_duration(&config, interval(&config));
                     continue;
                 }
                 Request::Update => {
@@ -109,7 +108,7 @@ fn main() -> Result<()> {
             },
         };
 
-        let result = ogygia_updated::run_once(&config, trigger, &events);
+        let result = ogygia_updated::run_once(&config, trigger.clone(), &events);
         match &result {
             Ok(outcome) => info!(?outcome, "update cycle finished"),
             Err(error) => error!(message = format!("{error:#}"), "update cycle failed"),
@@ -134,32 +133,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
 
-        wait = wait_duration(&config, interval(&config));
-    }
-}
-
-/// The base gap between scheduled cycles, with jitter applied.
-fn interval(config: &Config) -> Duration {
-    let jitter = match config.daemon.jitter_seconds {
-        0 => 0,
-        bound => rand::rng().random_range(0..bound),
-    };
-    Duration::from_secs(config.daemon.interval_seconds + jitter)
-}
-
-/// Clamp `base` to an active canary's remaining time so the daemon wakes
-/// to revert it on schedule. A lapsed deadline yields a zero wait, running
-/// the reverting cycle at once.
-fn wait_duration(config: &Config, base: Duration) -> Duration {
-    if let Ok(Some(CanaryState::Active {
-        expires_at: Some(deadline),
-        ..
-    })) = CanaryState::load(&config.canary_state_path())
-    {
-        let remaining = (deadline - Utc::now()).to_std().unwrap_or(Duration::ZERO);
-        base.min(remaining)
-    } else {
-        base
+        schedule.ran(&config.daemon, &trigger, Instant::now());
     }
 }
 
