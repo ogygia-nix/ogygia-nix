@@ -98,6 +98,7 @@ impl System for RealSystem<'_> {
             .args(NIX_LOG_FORMAT)
             .args(["--max-jobs", "0"])
             .args(["--option", "always-allow-substitutes", "true"])
+            .args(["--option", "narinfo-cache-negative-ttl", "300"])
             .arg("--no-link")
             .arg(flake_ref);
         self.run(Step::Prefetch, &mut command)
