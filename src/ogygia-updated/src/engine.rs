@@ -153,13 +153,21 @@ fn run(
             }
             start_canary(config, system, &repo, main_tip, &branch, expires_at, hold)
         }
-        Trigger::Manual => {
-            if let Some(CanaryState::Active { target, .. }) = &canary {
-                finish_canary(config, now, target, FinishReason::Cleared)?;
-                info!("cleared active canary for a manual update");
+        Trigger::Manual => match canary {
+            Some(CanaryState::Active { target, .. }) => {
+                info!("clearing the active canary for a manual update");
+                revert_canary(
+                    config,
+                    system,
+                    &repo,
+                    now,
+                    main_tip,
+                    &target,
+                    FinishReason::Cleared,
+                )
             }
-            update_to_tip(config, system, &repo, main_tip, true)
-        }
+            _ => update_to_tip(config, system, &repo, main_tip, true),
+        },
         Trigger::Scheduled => scheduled(config, system, &repo, now, boot_id, main_tip, canary),
     }
 }
@@ -234,9 +242,16 @@ fn scheduled(
     }
 
     if expires_at.is_some_and(|deadline| now >= deadline) {
-        finish_canary(config, now, &target, FinishReason::Expired)?;
         info!("canary timed out; reverting to the tracked branch");
-        return update_to_tip(config, system, repo, main_tip, true);
+        return revert_canary(
+            config,
+            system,
+            repo,
+            now,
+            main_tip,
+            &target,
+            FinishReason::Expired,
+        );
     }
 
     // Hold the trial open without re-driving the running system: keep an
@@ -412,6 +427,25 @@ fn stage_boot_floor(
     }
 
     Ok(floor)
+}
+
+/// Force the host off its active canary and onto `main_tip`. The canary is
+/// only finished once that works: without its record, later cycles would take
+/// a host still running it for one deliberately off the branch.
+fn revert_canary(
+    config: &Config,
+    system: &impl System,
+    repo: &Repo,
+    now: DateTime<Utc>,
+    main_tip: Oid,
+    target: &CanaryTarget,
+    reason: FinishReason,
+) -> Result<Outcome> {
+    let outcome = update_to_tip(config, system, repo, main_tip, true)?;
+    if outcome.served() {
+        finish_canary(config, now, target, reason)?;
+    }
+    Ok(outcome)
 }
 
 /// Record a canary as finished so `canary status` can explain how it ended.
@@ -612,6 +646,7 @@ mod tests {
         booted_kernel: Option<&'static str>,
         built_kernel: Option<&'static str>,
         fail_prefetch: bool,
+        fail_build: bool,
         /// Whether `attr_defined` reports the build attribute as present;
         /// `None` defaults to present, standing in for an attribute on the
         /// tracked branch. Set to `Some(false)` to model a freshly-added
@@ -644,6 +679,9 @@ mod tests {
             self.calls
                 .borrow_mut()
                 .push(Call::Build(flake_ref.to_string()));
+            if self.fail_build {
+                anyhow::bail!("build failed");
+            }
             Ok(PathBuf::from("/nix/store/new-system"))
         }
 
@@ -1603,6 +1641,48 @@ mod tests {
                 Call::SwitchToConfiguration(Activation::Switch),
             ]
         );
+    }
+
+    #[test]
+    fn a_canary_is_kept_until_the_host_has_left_it() {
+        for trigger in [Trigger::Scheduled, Trigger::Manual] {
+            let (mut fixture, origin, initial) = Fixture::new();
+            fixture.config.build.prefetch_attr = Some("warm".to_string());
+            let second = commit(&origin, "main", &[initial], "second");
+            let side = commit(&origin, "canary", &[initial], "side");
+            fixture.set_current(side);
+            fixture.set_next_boot(initial);
+            store_active(
+                &fixture.config,
+                side,
+                Some(now() - chrono::Duration::hours(1)),
+            );
+            let cycle =
+                |system: MockSystem, trigger| run(&fixture.config, &system, now(), BOOT, trigger);
+
+            let broken = MockSystem {
+                fail_build: true,
+                ..MockSystem::default()
+            };
+            cycle(broken, trigger.clone()).unwrap_err();
+            let uncached = MockSystem {
+                fail_prefetch: true,
+                ..MockSystem::default()
+            };
+            assert!(matches!(
+                cycle(uncached, trigger),
+                Ok(Outcome::PrefetchUnavailable { .. })
+            ));
+
+            // The next scheduled check still knows to take the host back.
+            assert_eq!(
+                cycle(MockSystem::default(), Trigger::Scheduled).unwrap(),
+                Outcome::Switched {
+                    commit: second.to_string()
+                }
+            );
+            assert_eq!(finish_reason(&fixture.config), FinishReason::Expired);
+        }
     }
 
     #[test]
